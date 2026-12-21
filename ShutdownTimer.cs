@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
@@ -13,6 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("ShutdownTimer")]
 [assembly: AssemblyProduct("ShutdownTimer")]
 [assembly: AssemblyDescription("Schedule, reschedule or cancel a Windows shutdown")]
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace ShutdownTimer
 {
@@ -582,6 +584,90 @@ namespace ShutdownTimer
         }
     }
 
+    static class PendingShutdown
+    {
+        private const string CommentPrefix = "Scheduled by ShutdownTimer to shut down in ";
+
+        private const string Filter =
+            "*[System[Provider[@Name='User32'] and (EventID=1074 or EventID=1075)] or " +
+            "(System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27] and " +
+            "EventData[Data[@Name='BootType']!=2])]";
+
+        public static string Comment(string duration)
+        {
+            return CommentPrefix + duration + ".";
+        }
+
+        public static bool Find(out DateTime startedLocal, out DateTime? whenLocal)
+        {
+            startedLocal = DateTime.MinValue;
+            whenLocal = null;
+            try
+            {
+                EventLogQuery query = new EventLogQuery("System", PathType.LogName, Filter);
+                query.ReverseDirection = true;
+                using (EventLogReader reader = new EventLogReader(query))
+                using (EventRecord record = reader.ReadEvent())
+                {
+                    if (record == null || record.Id != 1074 || !record.TimeCreated.HasValue ||
+                        !"User32".Equals(record.ProviderName, StringComparison.OrdinalIgnoreCase))
+                        return false;
+
+                    DateTime startedUtc = record.TimeCreated.Value.ToUniversalTime();
+                    startedLocal = startedUtc.ToLocalTime();
+
+                    string comment = null;
+                    if (record.Properties.Count > 5)
+                        comment = record.Properties[5].Value as string;
+
+                    int seconds;
+                    if (ParseSeconds(comment, out seconds))
+                    {
+                        DateTime whenUtc = startedUtc.AddSeconds(seconds);
+                        if (whenUtc > DateTime.UtcNow)
+                            whenLocal = whenUtc.ToLocalTime();
+                    }
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool ParseSeconds(string comment, out int seconds)
+        {
+            seconds = 0;
+            if (comment == null || !comment.StartsWith(CommentPrefix, StringComparison.Ordinal))
+                return false;
+
+            string[] parts = comment.Substring(CommentPrefix.Length).Trim().TrimEnd('.').Split(' ');
+            if (parts.Length == 0 || parts.Length % 2 != 0)
+                return false;
+
+            long total = 0;
+            for (int i = 0; i < parts.Length; i += 2)
+            {
+                int n;
+                if (!int.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out n))
+                    return false;
+
+                string unit = parts[i + 1].TrimEnd('s');
+                if (unit == "day") total += n * 86400L;
+                else if (unit == "hour") total += n * 3600L;
+                else if (unit == "minute") total += n * 60L;
+                else if (unit == "second") total += n;
+                else return false;
+            }
+
+            if (total < 1 || total > int.MaxValue)
+                return false;
+            seconds = (int)total;
+            return true;
+        }
+    }
+
     public class ShutdownForm : ThemedForm
     {
         private const int MaxSeconds = 315360000;
@@ -601,6 +687,25 @@ namespace ShutdownTimer
         {
             Icon = Own(AppIcon(S(32)));
             BuildLayout();
+            ShowPendingShutdown();
+        }
+
+        private void ShowPendingShutdown()
+        {
+            DateTime started;
+            DateTime? when;
+            if (!PendingShutdown.Find(out started, out when))
+                return;
+
+            if (when.HasValue)
+            {
+                int seconds = Math.Max(1, (int)Math.Ceiling((when.Value - DateTime.Now).TotalSeconds));
+                ShowMessage("A shutdown is scheduled for " + FormatWhen(when.Value) + "\n(in " + FormatDuration(seconds) + ").");
+            }
+            else
+            {
+                ShowMessage("A shutdown is scheduled, but the time is unknown.\n(It was set at " + FormatWhen(started) + ".)");
+            }
         }
 
         private void BuildLayout()
@@ -768,9 +873,12 @@ namespace ShutdownTimer
             int canceled = CancelShutdown(false);
 
             string error;
-            int code = RunShutdown("/s /t " + seconds.ToString(CultureInfo.InvariantCulture), out error);
+            DateTime issued = DateTime.Now;
+            int code = RunShutdown("/s /t " + seconds.ToString(CultureInfo.InvariantCulture) +
+                                   " /c \"" + PendingShutdown.Comment(duration) + "\"", out error);
             if (code == 0)
             {
+                when = issued.AddSeconds(seconds);
                 ShowMessage("Shutdown set for " + FormatWhen(when) + "\n(in " + duration + ").");
                 hoursTextBox.Clear();
             }
