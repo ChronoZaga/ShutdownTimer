@@ -1,8 +1,5 @@
-// ShutdownTimer v3 - schedule, reschedule or cancel a Windows shutdown.
-// Single file, C# 5: builds with the .NET Framework 4 csc.exe that ships with Windows.
-// Build with ShutdownTimer-Build.bat (it also sets the version number).
-
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -24,7 +21,6 @@ namespace ShutdownTimer
         [STAThread]
         static void Main()
         {
-            // The build embeds a DPI-aware manifest; this covers builds without it.
             try { Native.SetProcessDPIAware(); }
             catch { }
 
@@ -53,7 +49,6 @@ namespace ShutdownTimer
         public static extern bool DestroyIcon(IntPtr icon);
     }
 
-    // Pixel sizes are written for 100% scaling and converted to the screen's scaling.
     static class Dpi
     {
         private static readonly float Scale = GetScale();
@@ -86,7 +81,6 @@ namespace ShutdownTimer
         public Color Accent, AccentHover, AccentPressed, AccentText;
     }
 
-    // Light or dark, from Settings > Personalization > Colors, with the Windows accent color.
     static class Theme
     {
         public static Palette Current = Build();
@@ -157,7 +151,6 @@ namespace ShutdownTimer
             }
         }
 
-        // Windows keeps 8 shades of the accent color; 1 is light (for dark mode), 4 is dark (for light mode).
         private static Color AccentShade(int index, Color fallback)
         {
             try
@@ -179,10 +172,9 @@ namespace ShutdownTimer
             try
             {
                 int on = dark ? 1 : 0;
-                if (Native.DwmSetWindowAttribute(hwnd, 20, ref on, 4) != 0)  // DWMWA_USE_IMMERSIVE_DARK_MODE
-                    Native.DwmSetWindowAttribute(hwnd, 19, ref on, 4);       // same, before Windows 10 20H1
+                if (Native.DwmSetWindowAttribute(hwnd, 20, ref on, 4) != 0)
+                    Native.DwmSetWindowAttribute(hwnd, 19, ref on, 4);
 
-                // Redraw the frame so a live change shows at once.
                 Native.SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
             }
             catch
@@ -221,7 +213,6 @@ namespace ShutdownTimer
         }
     }
 
-    // Rounded button: accent-filled when Primary, outlined otherwise.
     public class RoundButton : Button
     {
         public bool Primary;
@@ -298,7 +289,6 @@ namespace ShutdownTimer
         }
     }
 
-    // Rounded text box with an accent underline while it has focus.
     public class InputBox : Control
     {
         public readonly TextBox Box = new TextBox();
@@ -309,7 +299,7 @@ namespace ShutdownTimer
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             Box.BorderStyle = BorderStyle.None;
-            Box.AutoSize = false; // a borderless box sizes to the bare font height and clips descenders
+            Box.AutoSize = false;
             Box.Enter += delegate { focused = true; Invalidate(); };
             Box.Leave += delegate { focused = false; Invalidate(); };
             Controls.Add(Box);
@@ -378,7 +368,6 @@ namespace ShutdownTimer
         }
     }
 
-    // Bottom strip that holds the buttons, with a thin line on top.
     public class FooterPanel : Panel
     {
         public FooterPanel()
@@ -395,15 +384,34 @@ namespace ShutdownTimer
         }
     }
 
-    // Base form: fonts, building blocks, and live light/dark switching.
     public class ThemedForm : Form
     {
         private const int WM_SETTINGCHANGE = 0x001A;
 
+        private readonly List<IDisposable> owned = new List<IDisposable>();
+
         public ThemedForm()
         {
             AutoScaleMode = AutoScaleMode.None;
-            Font = new Font("Segoe UI", 10F);
+            Font = Own(new Font("Segoe UI", 10F));
+            Opacity = 0.99;
+        }
+
+        protected T Own<T>(T item) where T : IDisposable
+        {
+            owned.Add(item);
+            return item;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                foreach (IDisposable item in owned)
+                    item.Dispose();
+                owned.Clear();
+            }
         }
 
         protected static int S(int pixels)
@@ -516,7 +524,6 @@ namespace ShutdownTimer
         }
     }
 
-    // Yes/No confirmation in the same style (a MessageBox cannot follow dark mode).
     public class ConfirmForm : ThemedForm
     {
         public ConfirmForm(string message, Icon icon)
@@ -533,7 +540,7 @@ namespace ShutdownTimer
             int pad = S(24);
             int gap = S(8);
 
-            Label title = MakeLabel("Confirm shutdown", false, new Font("Segoe UI Semibold", 14F));
+            Label title = MakeLabel("Confirm shutdown", false, Own(new Font("Segoe UI Semibold", 14F)));
             title.Location = new Point(pad, S(20));
 
             Size textSize = TextRenderer.MeasureText(message, Font, new Size(S(420), 0), TextFormatFlags.WordBreak);
@@ -541,9 +548,9 @@ namespace ShutdownTimer
             text.AutoSize = false;
             text.Size = new Size(textSize.Width + S(4), textSize.Height + S(4));
 
-            RoundButton yes = MakeButton("Yes", true);
+            RoundButton yes = MakeButton("Yes", false);
             yes.DialogResult = DialogResult.Yes;
-            RoundButton no = MakeButton("No", false);
+            RoundButton no = MakeButton("No", true);
             no.DialogResult = DialogResult.No;
 
             Controls.Add(title);
@@ -566,8 +573,9 @@ namespace ShutdownTimer
 
             ClientSize = new Size(contentWidth + 2 * pad, footer.Bottom);
 
-            AcceptButton = yes;
+            AcceptButton = no;
             CancelButton = no;
+            ActiveControl = no;
 
             ResumeLayout(false);
             PerformLayout();
@@ -576,10 +584,8 @@ namespace ShutdownTimer
 
     public class ShutdownForm : ThemedForm
     {
-        // shutdown.exe refuses /t values above 10 years.
         private const int MaxSeconds = 315360000;
 
-        // shutdown /a exit code when no shutdown is scheduled.
         private const int NoShutdownScheduled = 1116;
 
         private InputBox hoursInput;
@@ -588,10 +594,12 @@ namespace ShutdownTimer
         private RoundButton cancelShutdownButton;
         private RoundButton exitButton;
         private Label messageLabel;
+        private FooterPanel footer;
+        private int messageMinHeight;
 
         public ShutdownForm()
         {
-            Icon = AppIcon(S(32));
+            Icon = Own(AppIcon(S(32)));
             BuildLayout();
         }
 
@@ -608,24 +616,23 @@ namespace ShutdownTimer
             int gap = S(8);
             int iconSize = S(40);
 
-            // Header: icon, title and a one-line description
             PictureBox logo = new PictureBox();
             logo.Size = new Size(iconSize, iconSize);
             logo.SizeMode = PictureBoxSizeMode.Zoom;
-            logo.Image = AppIcon(iconSize).ToBitmap();
+            using (Icon big = AppIcon(iconSize))
+                logo.Image = Own(big.ToBitmap());
 
-            Label title = MakeLabel("Shutdown Timer", false, new Font("Segoe UI Semibold", 15F));
+            Label title = MakeLabel("Shutdown Timer", false, Own(new Font("Segoe UI Semibold", 15F)));
             Label subtitle = MakeLabel("Turn this PC off after a set number of hours.", true, null);
 
             Label fieldLabel = MakeLabel("Hours until shutdown (0 to cancel)", false, null);
 
             hoursInput = new InputBox();
-            hoursInput.Font = new Font("Segoe UI", 10.5F);
+            hoursInput.Font = Own(new Font("Segoe UI", 10.5F));
             hoursTextBox = hoursInput.Box;
 
             messageLabel = MakeLabel("", true, null);
             messageLabel.AutoSize = false;
-            messageLabel.AutoEllipsis = true;
 
             scheduleButton = MakeButton("Schedule Shutdown", true);
             scheduleButton.Click += ScheduleButton_Click;
@@ -643,7 +650,6 @@ namespace ShutdownTimer
             Controls.Add(hoursInput);
             Controls.Add(messageLabel);
 
-            // Widths come from the measured text, so everything fits at any scaling.
             RoundButton[] buttons = { scheduleButton, cancelShutdownButton, exitButton };
             int buttonWidth = 0;
             foreach (RoundButton b in buttons)
@@ -665,10 +671,11 @@ namespace ShutdownTimer
             hoursInput.SetBounds(pad, y, contentWidth, hoursInput.PreferredBoxHeight);
             y += hoursInput.Height + S(12);
 
-            messageLabel.SetBounds(pad, y, contentWidth, Font.Height * 2 + S(4));
+            messageMinHeight = Font.Height * 2 + S(4);
+            messageLabel.SetBounds(pad, y, contentWidth, messageMinHeight);
             y += messageLabel.Height + S(16);
 
-            FooterPanel footer = new FooterPanel();
+            footer = new FooterPanel();
             int footerPad = S(20);
             int x = pad;
             foreach (RoundButton b in buttons)
@@ -680,7 +687,6 @@ namespace ShutdownTimer
             int rowWidth = x - gap - pad;
             if (rowWidth < contentWidth)
             {
-                // Stretch the buttons to fill the row.
                 int extra = contentWidth - rowWidth;
                 x = pad;
                 for (int i = 0; i < buttons.Length; i++)
@@ -695,8 +701,8 @@ namespace ShutdownTimer
 
             ClientSize = new Size(contentWidth + 2 * pad, footer.Bottom);
 
-            AcceptButton = scheduleButton; // Enter schedules
-            CancelButton = exitButton;     // Esc exits
+            AcceptButton = scheduleButton;
+            CancelButton = exitButton;
             ActiveControl = hoursTextBox;
 
             ResumeLayout(false);
@@ -759,7 +765,7 @@ namespace ShutdownTimer
                 return;
             }
 
-            CancelShutdown(false);
+            int canceled = CancelShutdown(false);
 
             string error;
             int code = RunShutdown("/s /t " + seconds.ToString(CultureInfo.InvariantCulture), out error);
@@ -770,7 +776,10 @@ namespace ShutdownTimer
             }
             else
             {
-                ShowMessage("Could not schedule the shutdown: " + Describe(code, error));
+                string message = "Could not schedule the shutdown: " + Describe(code, error);
+                if (canceled == 0)
+                    message += "\nThe shutdown that was already scheduled was canceled, so none is scheduled now.";
+                ShowMessage(message);
             }
         }
 
@@ -780,13 +789,12 @@ namespace ShutdownTimer
             hoursTextBox.Clear();
         }
 
-        // Cancels any pending shutdown. When report is true, says what happened.
-        private void CancelShutdown(bool report)
+        private int CancelShutdown(bool report)
         {
             string error;
             int code = RunShutdown("/a", out error);
             if (!report)
-                return;
+                return code;
 
             if (code == 0)
                 ShowMessage("The scheduled shutdown was canceled.");
@@ -794,9 +802,9 @@ namespace ShutdownTimer
                 ShowMessage("No shutdown was scheduled.");
             else
                 ShowMessage("Could not cancel the shutdown: " + Describe(code, error));
+            return code;
         }
 
-        // Runs shutdown.exe and returns its exit code (-1 if it could not start).
         private static int RunShutdown(string arguments, out string error)
         {
             error = "";
@@ -830,7 +838,6 @@ namespace ShutdownTimer
             return "error " + code + ".";
         }
 
-        // Accepts the user's own decimal separator, and "." everywhere.
         private static bool TryParseHours(string input, out double hours)
         {
             NumberStyles style = NumberStyles.Float;
@@ -864,7 +871,6 @@ namespace ShutdownTimer
             return n + " " + unit + (n == 1 ? "" : "s");
         }
 
-        // "10:30 PM", or "Sat 12/20/2026 10:30 PM" when it is not today.
         private static string FormatWhen(DateTime when)
         {
             string time = when.ToShortTimeString();
@@ -876,6 +882,16 @@ namespace ShutdownTimer
         private void ShowMessage(string text)
         {
             messageLabel.Text = text;
+
+            Size needed = TextRenderer.MeasureText(text, messageLabel.Font, new Size(messageLabel.Width, 0),
+                TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+            int height = Math.Max(messageMinHeight, needed.Height + S(4));
+            if (height == messageLabel.Height)
+                return;
+
+            messageLabel.Height = height;
+            footer.Top = messageLabel.Bottom + S(16);
+            ClientSize = new Size(ClientSize.Width, footer.Bottom);
         }
     }
 }
