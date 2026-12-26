@@ -291,6 +291,79 @@ namespace ShutdownTimer
         }
     }
 
+    public class ThemedCheckBox : CheckBox
+    {
+        private bool hover;
+
+        public ThemedCheckBox()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AutoSize = false;
+        }
+
+        private static int BoxSize
+        {
+            get { return Dpi.S(18); }
+        }
+
+        public void FitToText()
+        {
+            Size text = TextRenderer.MeasureText(Text, Font);
+            Size = new Size(BoxSize + Dpi.S(8) + text.Width + Dpi.S(4), Math.Max(BoxSize, text.Height) + Dpi.S(6));
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnCheckedChanged(EventArgs e) { Invalidate(); base.OnCheckedChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Palette p = Theme.Current;
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : p.Content);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            int size = BoxSize;
+            Rectangle r = new Rectangle(Dpi.S(1), (Height - size) / 2, size - 1, size - 1);
+            using (GraphicsPath path = Theme.Rounded(r, Dpi.S(4)))
+            {
+                Color fill = Checked ? (hover ? p.AccentHover : p.Accent) : (hover ? p.ButtonHover : p.InputBack);
+                using (SolidBrush b = new SolidBrush(fill))
+                    g.FillPath(b, path);
+                if (!Checked)
+                    using (Pen pen = new Pen(p.InputBottom))
+                        g.DrawPath(pen, path);
+            }
+
+            if (Checked)
+            {
+                PointF[] tick =
+                {
+                    new PointF(r.X + r.Width * 0.24F, r.Y + r.Height * 0.52F),
+                    new PointF(r.X + r.Width * 0.43F, r.Y + r.Height * 0.71F),
+                    new PointF(r.X + r.Width * 0.77F, r.Y + r.Height * 0.32F)
+                };
+                using (Pen pen = new Pen(p.AccentText, Math.Max(1.5F, Dpi.S(2))))
+                    g.DrawLines(pen, tick);
+            }
+
+            if (Focused && ShowFocusCues)
+            {
+                Rectangle f = new Rectangle(0, 0, Width - 1, Height - 1);
+                using (GraphicsPath path = Theme.Rounded(f, Dpi.S(4)))
+                using (Pen pen = new Pen(p.Text))
+                    g.DrawPath(pen, path);
+            }
+
+            int x = r.Right + Dpi.S(8);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(x, 0, Width - x, Height), p.Text,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
+    }
+
     public class InputBox : Control
     {
         public readonly TextBox Box = new TextBox();
@@ -528,10 +601,10 @@ namespace ShutdownTimer
 
     public class ConfirmForm : ThemedForm
     {
-        public ConfirmForm(string message, Icon icon)
+        public ConfirmForm(string message, bool restart, Icon icon)
         {
             SuspendLayout();
-            Text = "Confirm Shutdown";
+            Text = restart ? "Confirm Restart" : "Confirm Shutdown";
             Icon = icon;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -542,7 +615,7 @@ namespace ShutdownTimer
             int pad = S(24);
             int gap = S(8);
 
-            Label title = MakeLabel("Confirm shutdown", false, Own(new Font("Segoe UI Semibold", 14F)));
+            Label title = MakeLabel(restart ? "Confirm restart" : "Confirm shutdown", false, Own(new Font("Segoe UI Semibold", 14F)));
             title.Location = new Point(pad, S(20));
 
             Size textSize = TextRenderer.MeasureText(message, Font, new Size(S(420), 0), TextFormatFlags.WordBreak);
@@ -586,22 +659,24 @@ namespace ShutdownTimer
 
     static class PendingShutdown
     {
-        private const string CommentPrefix = "Scheduled by ShutdownTimer to shut down in ";
+        private const string ShutdownPrefix = "Scheduled by ShutdownTimer to shut down in ";
+        private const string RestartPrefix = "Scheduled by ShutdownTimer to restart in ";
 
         private const string Filter =
             "*[System[Provider[@Name='User32'] and (EventID=1074 or EventID=1075)] or " +
             "(System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27] and " +
             "EventData[Data[@Name='BootType']!=2])]";
 
-        public static string Comment(string duration)
+        public static string Comment(string duration, bool restart)
         {
-            return CommentPrefix + duration + ".";
+            return (restart ? RestartPrefix : ShutdownPrefix) + duration + ".";
         }
 
-        public static bool Find(out DateTime startedLocal, out DateTime? whenLocal)
+        public static bool Find(out DateTime startedLocal, out DateTime? whenLocal, out bool restart)
         {
             startedLocal = DateTime.MinValue;
             whenLocal = null;
+            restart = false;
             try
             {
                 EventLogQuery query = new EventLogQuery("System", PathType.LogName, Filter);
@@ -616,9 +691,15 @@ namespace ShutdownTimer
                     DateTime startedUtc = record.TimeCreated.Value.ToUniversalTime();
                     startedLocal = startedUtc.ToLocalTime();
 
+                    if (record.Properties.Count > 4)
+                        restart = "restart".Equals(record.Properties[4].Value as string, StringComparison.OrdinalIgnoreCase);
+
                     string comment = null;
                     if (record.Properties.Count > 5)
                         comment = record.Properties[5].Value as string;
+
+                    if (comment != null && comment.StartsWith(RestartPrefix, StringComparison.Ordinal))
+                        restart = true;
 
                     int seconds;
                     if (ParseSeconds(comment, out seconds))
@@ -639,10 +720,14 @@ namespace ShutdownTimer
         private static bool ParseSeconds(string comment, out int seconds)
         {
             seconds = 0;
-            if (comment == null || !comment.StartsWith(CommentPrefix, StringComparison.Ordinal))
+            if (comment == null)
                 return false;
 
-            string[] parts = comment.Substring(CommentPrefix.Length).Trim().TrimEnd('.').Split(' ');
+            string prefix = comment.StartsWith(RestartPrefix, StringComparison.Ordinal) ? RestartPrefix : ShutdownPrefix;
+            if (!comment.StartsWith(prefix, StringComparison.Ordinal))
+                return false;
+
+            string[] parts = comment.Substring(prefix.Length).Trim().TrimEnd('.').Split(' ');
             if (parts.Length == 0 || parts.Length % 2 != 0)
                 return false;
 
@@ -676,6 +761,7 @@ namespace ShutdownTimer
 
         private InputBox hoursInput;
         private TextBox hoursTextBox;
+        private ThemedCheckBox restartCheckBox;
         private RoundButton scheduleButton;
         private RoundButton cancelShutdownButton;
         private RoundButton exitButton;
@@ -694,17 +780,20 @@ namespace ShutdownTimer
         {
             DateTime started;
             DateTime? when;
-            if (!PendingShutdown.Find(out started, out when))
+            bool restart;
+            if (!PendingShutdown.Find(out started, out when, out restart))
                 return;
+
+            string kind = restart ? "restart" : "shutdown";
 
             if (when.HasValue)
             {
                 int seconds = Math.Max(1, (int)Math.Ceiling((when.Value - DateTime.Now).TotalSeconds));
-                ShowMessage("A shutdown is scheduled for " + FormatWhen(when.Value) + "\n(in " + FormatDuration(seconds) + ").");
+                ShowMessage("A " + kind + " is scheduled for " + FormatWhen(when.Value) + "\n(in " + FormatDuration(seconds) + ").");
             }
             else
             {
-                ShowMessage("A shutdown is scheduled, but the time is unknown.\n(It was set at " + FormatWhen(started) + ".)");
+                ShowMessage("A " + kind + " is scheduled, but the time is unknown.\n(It was set at " + FormatWhen(started) + ".)");
             }
         }
 
@@ -728,13 +817,23 @@ namespace ShutdownTimer
                 logo.Image = Own(big.ToBitmap());
 
             Label title = MakeLabel("Shutdown Timer", false, Own(new Font("Segoe UI Semibold", 15F)));
-            Label subtitle = MakeLabel("Turn this PC off after a set number of hours.", true, null);
+            Label subtitle = MakeLabel("Turn off or restart this PC after a set number of hours.", true, null);
 
             Label fieldLabel = MakeLabel("Hours until shutdown (0 to cancel)", false, null);
 
             hoursInput = new InputBox();
             hoursInput.Font = Own(new Font("Segoe UI", 10.5F));
             hoursTextBox = hoursInput.Box;
+
+            restartCheckBox = new ThemedCheckBox();
+            restartCheckBox.Text = "Restart instead of shutting down";
+            restartCheckBox.Font = Font;
+            restartCheckBox.FitToText();
+            restartCheckBox.CheckedChanged += delegate
+            {
+                scheduleButton.Text = restartCheckBox.Checked ? "Schedule Restart" : "Schedule Shutdown";
+                cancelShutdownButton.Text = restartCheckBox.Checked ? "Cancel Restart" : "Cancel Shutdown";
+            };
 
             messageLabel = MakeLabel("", true, null);
             messageLabel.AutoSize = false;
@@ -753,6 +852,7 @@ namespace ShutdownTimer
             Controls.Add(subtitle);
             Controls.Add(fieldLabel);
             Controls.Add(hoursInput);
+            Controls.Add(restartCheckBox);
             Controls.Add(messageLabel);
 
             RoundButton[] buttons = { scheduleButton, cancelShutdownButton, exitButton };
@@ -774,7 +874,10 @@ namespace ShutdownTimer
             y += fieldLabel.PreferredHeight + S(6);
 
             hoursInput.SetBounds(pad, y, contentWidth, hoursInput.PreferredBoxHeight);
-            y += hoursInput.Height + S(12);
+            y += hoursInput.Height + S(10);
+
+            restartCheckBox.Location = new Point(pad, y);
+            y += restartCheckBox.Height + S(10);
 
             messageMinHeight = Font.Height * 2 + S(4);
             messageLabel.SetBounds(pad, y, contentWidth, messageMinHeight);
@@ -850,16 +953,17 @@ namespace ShutdownTimer
                 return;
             }
 
+            bool restart = restartCheckBox.Checked;
             int seconds = (int)rawSeconds;
             DateTime when = DateTime.Now.AddSeconds(seconds);
             string duration = FormatDuration(seconds);
 
             DialogResult answer;
             using (ConfirmForm confirm = new ConfirmForm(
-                "Shut down in " + duration + ", at " + FormatWhen(when) + "?\n\n" +
-                "Any shutdown already scheduled will be replaced.\n" +
+                (restart ? "Restart in " : "Shut down in ") + duration + ", at " + FormatWhen(when) + "?\n\n" +
+                "Any shutdown or restart already scheduled will be replaced.\n" +
                 "Windows will force open apps to close, so save your work first.",
-                Icon))
+                restart, Icon))
             {
                 answer = confirm.ShowDialog(this);
             }
@@ -874,19 +978,19 @@ namespace ShutdownTimer
 
             string error;
             DateTime issued = DateTime.Now;
-            int code = RunShutdown("/s /t " + seconds.ToString(CultureInfo.InvariantCulture) +
-                                   " /c \"" + PendingShutdown.Comment(duration) + "\"", out error);
+            int code = RunShutdown((restart ? "/r" : "/s") + " /f /t " + seconds.ToString(CultureInfo.InvariantCulture) +
+                                   " /d p:0:0 /c \"" + PendingShutdown.Comment(duration, restart) + "\"", out error);
             if (code == 0)
             {
                 when = issued.AddSeconds(seconds);
-                ShowMessage("Shutdown set for " + FormatWhen(when) + "\n(in " + duration + ").");
+                ShowMessage((restart ? "Restart" : "Shutdown") + " set for " + FormatWhen(when) + "\n(in " + duration + ").");
                 hoursTextBox.Clear();
             }
             else
             {
-                string message = "Could not schedule the shutdown: " + Describe(code, error);
+                string message = "Could not schedule the " + (restart ? "restart" : "shutdown") + ": " + Describe(code, error);
                 if (canceled == 0)
-                    message += "\nThe shutdown that was already scheduled was canceled, so none is scheduled now.";
+                    message += "\nThe shutdown or restart that was already scheduled was canceled, so none is scheduled now.";
                 ShowMessage(message);
             }
         }
@@ -901,16 +1005,37 @@ namespace ShutdownTimer
         {
             string error;
             int code = RunShutdown("/a", out error);
+            if (code == 0)
+                LogCancel(report);
             if (!report)
                 return code;
 
             if (code == 0)
-                ShowMessage("The scheduled shutdown was canceled.");
+                ShowMessage("The scheduled shutdown or restart was canceled.");
             else if (code == NoShutdownScheduled)
-                ShowMessage("No shutdown was scheduled.");
+                ShowMessage("No shutdown or restart was scheduled.");
             else
-                ShowMessage("Could not cancel the shutdown: " + Describe(code, error));
+                ShowMessage("Could not cancel the shutdown or restart: " + Describe(code, error));
             return code;
+        }
+
+        private static void LogCancel(bool requested)
+        {
+            try
+            {
+                const string source = "Application";
+                if (!EventLog.SourceExists(source))
+                    return;
+
+                string user = Environment.UserDomainName + "\\" + Environment.UserName;
+                string message = requested
+                    ? "ShutdownTimer: the scheduled shutdown or restart was canceled by " + user + "."
+                    : "ShutdownTimer: the scheduled shutdown or restart was canceled by " + user + " to set a new one.";
+                EventLog.WriteEntry(source, message, EventLogEntryType.Information, 1075);
+            }
+            catch
+            {
+            }
         }
 
         private static int RunShutdown(string arguments, out string error)

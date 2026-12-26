@@ -1,7 +1,7 @@
 @echo off
 setlocal
 
-set VERSION=3.2
+set VERSION=3.3
 
 set NAME=ShutdownTimer
 set SRC=%~dp0%NAME%.cs
